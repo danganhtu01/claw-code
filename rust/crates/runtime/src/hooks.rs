@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::fmt::Write as FmtWrite;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -796,19 +796,55 @@ impl CommandWithStdin {
         abort_signal: Option<&HookAbortSignal>,
     ) -> std::io::Result<CommandExecution> {
         let mut child = self.command.spawn()?;
+
+        // Drain stdout and stderr on background threads concurrently with the stdin write.
+        // Without this, a subprocess that fills its stdout pipe buffer before consuming all
+        // stdin causes both sides to block permanently (classic pipe deadlock).
+        let stdout_thread = child.stdout.take().map(|mut out| {
+            thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                out.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+        });
+        let stderr_thread = child.stderr.take().map(|mut err| {
+            thread::spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                err.read_to_end(&mut buf)?;
+                Ok(buf)
+            })
+        });
+
         if let Some(mut child_stdin) = child.stdin.take() {
             child_stdin.write_all(stdin)?;
+            // Drop child_stdin here to send EOF to the subprocess.
         }
 
         loop {
             if abort_signal.is_some_and(HookAbortSignal::is_aborted) {
                 let _ = child.kill();
-                let _ = child.wait_with_output();
+                let _ = child.wait();
+                // Thread handles are dropped here; the kill closes the pipe write-ends
+                // so both drain threads reach EOF and exit on their own.
                 return Ok(CommandExecution::Cancelled);
             }
 
             match child.try_wait()? {
-                Some(_) => return child.wait_with_output().map(CommandExecution::Finished),
+                Some(status) => {
+                    let stdout = stdout_thread
+                        .map(|t| t.join().unwrap_or_else(|_| Ok(Vec::new())))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let stderr = stderr_thread
+                        .map(|t| t.join().unwrap_or_else(|_| Ok(Vec::new())))
+                        .transpose()?
+                        .unwrap_or_default();
+                    return Ok(CommandExecution::Finished(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    }));
+                }
                 None => thread::sleep(Duration::from_millis(20)),
             }
         }
@@ -1137,6 +1173,22 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn large_stdout_does_not_deadlock() {
+        // Regression test for the >64 KB pipe deadlock: the subprocess writes 128 KB to
+        // stdout without consuming stdin. The old synchronous write-then-poll pattern would
+        // block here because the stdout pipe buffer filled with nobody reading it.
+        let runner = HookRunner::new(RuntimeHookConfig::new(
+            vec!["head -c 131072 /dev/zero".to_string()],
+            Vec::new(),
+            Vec::new(),
+        ));
+        let result = runner.run_pre_tool_use("Bash", r#"{"command":"test"}"#);
+        // Binary zeros won't parse as JSON — the result is a failure, but it must COMPLETE.
+        assert!(!result.is_cancelled());
     }
 
     #[cfg(windows)]
