@@ -100,6 +100,7 @@ enum Scenario {
     PluginToolRoundtrip,
     AutoCompactTriggered,
     TokenCostReporting,
+    EditFileRoundtrip,
 }
 
 impl Scenario {
@@ -117,6 +118,7 @@ impl Scenario {
             "plugin_tool_roundtrip" => Some(Self::PluginToolRoundtrip),
             "auto_compact_triggered" => Some(Self::AutoCompactTriggered),
             "token_cost_reporting" => Some(Self::TokenCostReporting),
+            "edit_file_roundtrip" => Some(Self::EditFileRoundtrip),
             _ => None,
         }
     }
@@ -135,6 +137,7 @@ impl Scenario {
             Self::PluginToolRoundtrip => "plugin_tool_roundtrip",
             Self::AutoCompactTriggered => "auto_compact_triggered",
             Self::TokenCostReporting => "token_cost_reporting",
+            Self::EditFileRoundtrip => "edit_file_roundtrip",
         }
     }
 }
@@ -464,6 +467,17 @@ fn build_stream_body(request: &MessageRequest, scenario: Scenario) -> String {
         Scenario::TokenCostReporting => {
             final_text_sse_with_usage("token cost reporting parity complete.", 1_000, 500)
         }
+        Scenario::EditFileRoundtrip => match latest_tool_result(request) {
+            Some((tool_output, _)) => final_text_sse(&format!(
+                "edit_file roundtrip complete: {}",
+                extract_file_path(&tool_output)
+            )),
+            None => tool_use_sse(
+                "toolu_edit_fixture",
+                "edit_file",
+                &[r#"{"path":"fixture.txt","old_string":"original","new_string":"edited"}"#],
+            ),
+        },
     }
 }
 
@@ -634,6 +648,21 @@ fn build_message_response(request: &MessageRequest, scenario: Scenario) -> Messa
             1_000,
             500,
         ),
+        Scenario::EditFileRoundtrip => match latest_tool_result(request) {
+            Some((tool_output, _)) => text_message_response(
+                "msg_edit_file_final",
+                &format!(
+                    "edit_file roundtrip complete: {}",
+                    extract_file_path(&tool_output)
+                ),
+            ),
+            None => tool_message_response(
+                "msg_edit_file_tool",
+                "toolu_edit_fixture",
+                "edit_file",
+                json!({"path": "fixture.txt", "old_string": "original", "new_string": "edited"}),
+            ),
+        },
     }
 }
 
@@ -651,6 +680,7 @@ fn request_id_for(scenario: Scenario) -> &'static str {
         Scenario::PluginToolRoundtrip => "req_plugin_tool_roundtrip",
         Scenario::AutoCompactTriggered => "req_auto_compact_triggered",
         Scenario::TokenCostReporting => "req_token_cost_reporting",
+        Scenario::EditFileRoundtrip => "req_edit_file_roundtrip",
     }
 }
 

@@ -163,8 +163,13 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     let container = detect_container_environment();
     let namespace_supported = cfg!(target_os = "linux") && unshare_user_namespace_works();
     let network_supported = namespace_supported;
-    let filesystem_active =
-        request.enabled && request.filesystem_mode != FilesystemIsolationMode::Off;
+    // Filesystem isolation is NOT yet kernel-enforced: `build_linux_sandbox_command`
+    // passes `--mount` to create a new mount namespace, but never configures it
+    // (no bind mounts, no pivot_root, no Landlock/seccomp). `WorkspaceOnly` and
+    // `AllowList` therefore behave identically to `Off` at the kernel level.
+    // We report `filesystem_active = false` until actual enforcement is in place,
+    // so that callers making access decisions on this field are not misled.
+    let filesystem_active = false;
     let mut fallback_reasons = Vec::new();
 
     if request.enabled && request.namespace_restrictions && !namespace_supported {
@@ -181,6 +186,13 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     {
         fallback_reasons
             .push("filesystem allow-list requested without configured mounts".to_string());
+    }
+    if request.enabled && request.filesystem_mode != FilesystemIsolationMode::Off {
+        fallback_reasons.push(
+            "filesystem isolation requested but not kernel-enforced: mount namespace is created \
+             but no bind mounts or pivot_root have been applied; all parent paths remain visible"
+                .to_string(),
+        );
     }
 
     let active = request.enabled
@@ -223,6 +235,10 @@ pub fn build_linux_sandbox_command(
     let mut args = vec![
         "--user".to_string(),
         "--map-root-user".to_string(),
+        // `--mount` creates a new mount namespace (child inherits parent's mount
+        // table but its own mount operations don't escape). It does NOT restrict
+        // which paths are visible — WorkspaceOnly/AllowList modes require bind
+        // mounts + pivot_root or Landlock rules that are not yet implemented.
         "--mount".to_string(),
         "--ipc".to_string(),
         "--pid".to_string(),
@@ -241,6 +257,9 @@ pub fn build_linux_sandbox_command(
     let mut env = vec![
         ("HOME".to_string(), sandbox_home.display().to_string()),
         ("TMPDIR".to_string(), sandbox_tmp.display().to_string()),
+        // Informational only — the kernel does not read these. A future enforcer
+        // (e.g. an init process that sets up bind mounts before exec) would consume
+        // them; until then they have no security effect.
         (
             "CLAWD_SANDBOX_FILESYSTEM_MODE".to_string(),
             status.filesystem_mode.as_str().to_string(),
@@ -379,6 +398,92 @@ mod tests {
             assert_eq!(launcher.program, "unshare");
             assert!(launcher.args.iter().any(|arg| arg == "--mount"));
             assert!(launcher.args.iter().any(|arg| arg == "--net") == status.network_active);
+        }
+    }
+
+    // --- Hardening regression tests: filesystem_active false guarantee ---
+
+    #[test]
+    fn filesystem_active_is_false_for_workspace_only_mode() {
+        // Regression: `filesystem_active` must NOT be true just because
+        // WorkspaceOnly is configured — the mount namespace is created but no
+        // bind mounts or pivot_root are applied, so the kernel enforces nothing.
+        use super::{resolve_sandbox_status_for_request, SandboxRequest};
+        let request = SandboxRequest {
+            enabled: true,
+            namespace_restrictions: false,
+            network_isolation: false,
+            filesystem_mode: FilesystemIsolationMode::WorkspaceOnly,
+            allowed_mounts: vec![],
+        };
+        let status = resolve_sandbox_status_for_request(&request, Path::new("/workspace"));
+        assert!(
+            !status.filesystem_active,
+            "filesystem_active must be false until kernel enforcement is implemented"
+        );
+    }
+
+    #[test]
+    fn filesystem_active_is_false_for_allow_list_mode() {
+        use super::{resolve_sandbox_status_for_request, SandboxRequest};
+        let request = SandboxRequest {
+            enabled: true,
+            namespace_restrictions: false,
+            network_isolation: false,
+            filesystem_mode: FilesystemIsolationMode::AllowList,
+            allowed_mounts: vec!["/workspace".to_string()],
+        };
+        let status = resolve_sandbox_status_for_request(&request, Path::new("/workspace"));
+        assert!(!status.filesystem_active);
+    }
+
+    #[test]
+    fn fallback_reason_set_when_filesystem_mode_is_non_off() {
+        // Any non-Off filesystem mode must produce a fallback_reason explaining
+        // that enforcement is absent, so callers are not silently deceived.
+        use super::{resolve_sandbox_status_for_request, SandboxRequest};
+        for mode in [
+            FilesystemIsolationMode::WorkspaceOnly,
+            FilesystemIsolationMode::AllowList,
+        ] {
+            let request = SandboxRequest {
+                enabled: true,
+                namespace_restrictions: false,
+                network_isolation: false,
+                filesystem_mode: mode,
+                allowed_mounts: vec!["/workspace".to_string()],
+            };
+            let status = resolve_sandbox_status_for_request(&request, Path::new("/workspace"));
+            assert!(
+                status.fallback_reason.is_some(),
+                "expected fallback_reason for filesystem_mode={mode:?}"
+            );
+            let reason = status.fallback_reason.unwrap();
+            assert!(
+                reason.contains("not kernel-enforced"),
+                "fallback_reason should mention enforcement gap: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn filesystem_active_is_false_when_mode_is_off() {
+        use super::{resolve_sandbox_status_for_request, SandboxRequest};
+        let request = SandboxRequest {
+            enabled: true,
+            namespace_restrictions: false,
+            network_isolation: false,
+            filesystem_mode: FilesystemIsolationMode::Off,
+            allowed_mounts: vec![],
+        };
+        let status = resolve_sandbox_status_for_request(&request, Path::new("/workspace"));
+        assert!(!status.filesystem_active);
+        // Off mode must NOT produce a "not kernel-enforced" fallback_reason.
+        if let Some(ref reason) = status.fallback_reason {
+            assert!(
+                !reason.contains("not kernel-enforced"),
+                "Off mode should not warn about unimplemented enforcement: {reason}"
+            );
         }
     }
 }

@@ -98,10 +98,30 @@ const WRITE_REDIRECTIONS: &[&str] = &[">", ">>", ">&"];
 
 /// Validate that a command is allowed under read-only mode.
 ///
+/// Splits on unquoted pipeline/chain operators (`|`, `&&`, `||`, `;`) before checking
+/// so that write commands hidden after a pipe or semicolon are not missed.
+///
 /// Corresponds to upstream `tools/BashTool/readOnlyValidation.ts`.
 #[must_use]
 pub fn validate_read_only(command: &str, mode: PermissionMode) -> ValidationResult {
     if mode != PermissionMode::ReadOnly {
+        return ValidationResult::Allow;
+    }
+
+    for segment in split_shell_pipeline(command) {
+        let result = validate_read_only_segment(segment.trim());
+        if result != ValidationResult::Allow {
+            return result;
+        }
+    }
+
+    ValidationResult::Allow
+}
+
+/// Validate a single command segment (containing no unquoted pipeline/chain operators)
+/// against the read-only rules.
+fn validate_read_only_segment(command: &str) -> ValidationResult {
+    if command.is_empty() {
         return ValidationResult::Allow;
     }
 
@@ -129,15 +149,23 @@ pub fn validate_read_only(command: &str, mode: PermissionMode) -> ValidationResu
         }
     }
 
-    // Check for sudo wrapping write commands.
+    // Check for sudo wrapping write commands.  Re-enter the full pipeline-aware path so
+    // that `sudo cmd1 | cmd2` is still caught after the sudo prefix is stripped.
     if first_command == "sudo" {
         let inner = extract_sudo_inner(command);
         if !inner.is_empty() {
-            let inner_result = validate_read_only(inner, mode);
+            let inner_result = validate_read_only(inner, PermissionMode::ReadOnly);
             if inner_result != ValidationResult::Allow {
                 return inner_result;
             }
         }
+    }
+
+    // Check for sed in-place editing (sed is not in WRITE_COMMANDS but -i mutates files).
+    if first_command == "sed" && command.contains(" -i") {
+        return ValidationResult::Block {
+            reason: "sed -i (in-place editing) is not allowed in read-only mode".to_string(),
+        };
     }
 
     // Check for write redirections.
@@ -353,28 +381,105 @@ pub fn validate_sed(command: &str, mode: PermissionMode) -> ValidationResult {
 // pathValidation
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when any whitespace-delimited token in `command` that
+/// contains `../` resolves to a path outside `workspace` after collapsing
+/// `..` components (pure string analysis — no filesystem access required).
+///
+/// Fixes the previous string-contains heuristic that could be bypassed by
+/// embedding the workspace prefix in an absolute escaping path, e.g.:
+///   `cat /workspace/../../../etc/passwd` with workspace `/workspace`
+fn traversal_escapes_workspace(command: &str, workspace: &Path) -> bool {
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+
+    for raw in command.split_whitespace() {
+        let token = raw.trim_matches(|c: char| c == '\'' || c == '"');
+        if !token.contains("../") && !token.ends_with("..") {
+            continue;
+        }
+
+        let path = Path::new(token);
+        let mut segments: Vec<OsString> = Vec::new();
+        let mut is_absolute = false;
+
+        // Seed relative paths with workspace so `..` components are counted
+        // against the correct depth.
+        let prefix: Vec<Component<'_>> = if path.is_absolute() {
+            vec![]
+        } else {
+            workspace.components().collect()
+        };
+
+        for component in prefix.into_iter().chain(path.components()) {
+            match component {
+                Component::RootDir => {
+                    is_absolute = true;
+                    segments.clear();
+                }
+                Component::Normal(s) => segments.push(s.to_os_string()),
+                Component::ParentDir => {
+                    segments.pop();
+                }
+                Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+
+        let mut resolved = PathBuf::new();
+        if is_absolute {
+            resolved.push("/");
+        }
+        for seg in segments {
+            resolved.push(seg);
+        }
+
+        if !resolved.starts_with(workspace) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `command` contains any home-directory expansion pattern:
+/// `~/`, `$HOME`, `${HOME}`, or `~username/`.
+fn contains_home_dir_ref(command: &str) -> bool {
+    if command.contains("~/") || command.contains("$HOME") || command.contains("${HOME}") {
+        return true;
+    }
+    // ~username/ — tilde expansion for named users (e.g. `~root/`, `~alice/`).
+    let bytes = command.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] != b'~' {
+            continue;
+        }
+        let rest = &command[i + 1..];
+        let name_len = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .count();
+        if name_len > 0
+            && rest.len() > name_len
+            && rest.chars().nth(name_len) == Some('/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validate that command paths don't include suspicious traversal patterns.
 ///
 /// Corresponds to upstream `tools/BashTool/pathValidation.ts`.
 #[must_use]
 pub fn validate_paths(command: &str, workspace: &Path) -> ValidationResult {
-    // Check for directory traversal attempts.
-    if command.contains("../") {
-        let workspace_str = workspace.to_string_lossy();
-        // Allow traversal if it resolves within workspace (heuristic).
-        if !command.contains(&*workspace_str) {
-            return ValidationResult::Warn {
-                message: "Command contains directory traversal pattern '../' — verify the target path resolves within the workspace".to_string(),
-            };
-        }
+    if command.contains("../") && traversal_escapes_workspace(command, workspace) {
+        return ValidationResult::Warn {
+            message: "Command contains directory traversal pattern '../' — verify the target path resolves within the workspace".to_string(),
+        };
     }
 
-    // Check for home directory references that could escape workspace.
-    if command.contains("~/") || command.contains("$HOME") {
+    if contains_home_dir_ref(command) {
         return ValidationResult::Warn {
-            message:
-                "Command references home directory — verify it stays within the workspace scope"
-                    .to_string(),
+            message: "Command references home directory — verify it stays within the workspace scope".to_string(),
         };
     }
 
@@ -617,6 +722,70 @@ pub fn validate_command(command: &str, mode: PermissionMode, workspace: &Path) -
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Split a shell command on unquoted pipeline/chain operators (`|`, `&&`, `||`, `;`).
+///
+/// Single- and double-quoted strings are respected so that operators inside `'…'` or
+/// `"…"` are not treated as separators.  This is intentionally minimal — it handles
+/// the common bypass patterns without attempting a full POSIX parse (no subshell,
+/// no process-substitution, no backslash escaping outside quotes).
+fn split_shell_pipeline(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                // Consume single-quoted string verbatim.
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1; // skip closing '
+                }
+            }
+            b'"' => {
+                // Consume double-quoted string, honouring backslash escapes.
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2; // skip \X
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1; // skip closing "
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'|' => {
+                segments.push(&command[start..i]);
+                // Advance past || (logical-or) or | (pipe).
+                i += if i + 1 < bytes.len() && bytes[i + 1] == b'|' { 2 } else { 1 };
+                start = i;
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                segments.push(&command[start..i]);
+                i += 2;
+                start = i;
+            }
+            b';' => {
+                segments.push(&command[start..i]);
+                i += 1;
+                start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    segments.push(&command[start..]);
+    segments
+}
 
 /// Extract the first bare command from a pipeline/chain, stripping env vars and sudo.
 fn extract_first_command(command: &str) -> String {
@@ -875,10 +1044,50 @@ mod tests {
     }
 
     #[test]
+    fn warns_traversal_with_workspace_prefix_bypass() {
+        // Regression: the old heuristic silently allowed this because the
+        // workspace string appeared in the command, even though the resolved
+        // path escapes to /etc/passwd.
+        let workspace = PathBuf::from("/workspace");
+        assert!(matches!(
+            validate_paths("cat /workspace/../../../etc/passwd", &workspace),
+            ValidationResult::Warn { message } if message.contains("traversal")
+        ));
+    }
+
+    #[test]
+    fn allows_traversal_within_workspace() {
+        // /workspace/subdir/../file.txt resolves to /workspace/file.txt — safe.
+        let workspace = PathBuf::from("/workspace");
+        assert_eq!(
+            validate_paths("cat /workspace/subdir/../file.txt", &workspace),
+            ValidationResult::Allow
+        );
+    }
+
+    #[test]
     fn warns_home_directory_reference() {
         let workspace = PathBuf::from("/workspace/project");
         assert!(matches!(
             validate_paths("cat ~/.ssh/id_rsa", &workspace),
+            ValidationResult::Warn { message } if message.contains("home directory")
+        ));
+    }
+
+    #[test]
+    fn warns_home_dollar_brace() {
+        let workspace = PathBuf::from("/workspace");
+        assert!(matches!(
+            validate_paths("cat ${HOME}/.ssh/id_rsa", &workspace),
+            ValidationResult::Warn { message } if message.contains("home directory")
+        ));
+    }
+
+    #[test]
+    fn warns_home_tilde_username() {
+        let workspace = PathBuf::from("/workspace");
+        assert!(matches!(
+            validate_paths("cat ~root/.ssh/authorized_keys", &workspace),
             ValidationResult::Warn { message } if message.contains("home directory")
         ));
     }
@@ -987,6 +1196,83 @@ mod tests {
             validate_command("ls -la", PermissionMode::ReadOnly, &workspace),
             ValidationResult::Allow
         );
+    }
+
+    // --- pipeline / chain bypass regression tests ---
+
+    #[test]
+    fn blocks_pipe_to_tee_in_read_only() {
+        assert!(matches!(
+            validate_read_only("cat /dev/null | tee /tmp/stolen", PermissionMode::ReadOnly),
+            ValidationResult::Block { reason } if reason.contains("tee")
+        ));
+    }
+
+    #[test]
+    fn blocks_and_then_rm_in_read_only() {
+        assert!(matches!(
+            validate_read_only("true && rm -rf /tmp/x", PermissionMode::ReadOnly),
+            ValidationResult::Block { reason } if reason.contains("rm")
+        ));
+    }
+
+    #[test]
+    fn blocks_or_else_touch_in_read_only() {
+        assert!(matches!(
+            validate_read_only("false || touch /tmp/x", PermissionMode::ReadOnly),
+            ValidationResult::Block { reason } if reason.contains("touch")
+        ));
+    }
+
+    #[test]
+    fn blocks_semicolon_dd_in_read_only() {
+        assert!(matches!(
+            validate_read_only(
+                "ls; dd if=/dev/zero of=/tmp/file bs=1 count=1",
+                PermissionMode::ReadOnly
+            ),
+            ValidationResult::Block { reason } if reason.contains("dd")
+        ));
+    }
+
+    #[test]
+    fn allows_pipeline_of_read_only_commands() {
+        assert_eq!(
+            validate_read_only(
+                "cat /etc/hosts | grep localhost | head -5",
+                PermissionMode::ReadOnly
+            ),
+            ValidationResult::Allow
+        );
+    }
+
+    #[test]
+    fn quoted_pipe_not_treated_as_separator() {
+        // The | inside single quotes is literal text, not a pipe operator.
+        assert_eq!(
+            validate_read_only("echo 'cat | tee'", PermissionMode::ReadOnly),
+            ValidationResult::Allow
+        );
+    }
+
+    #[test]
+    fn double_quoted_pipe_not_treated_as_separator() {
+        assert_eq!(
+            validate_read_only("echo \"cat | tee\"", PermissionMode::ReadOnly),
+            ValidationResult::Allow
+        );
+    }
+
+    #[test]
+    fn blocks_sed_inplace_after_pipe_in_read_only() {
+        // sed -i after a pipe must be caught even though sed is not in WRITE_COMMANDS.
+        assert!(matches!(
+            validate_read_only(
+                "ls | sed -i 's/secret//' /etc/passwd",
+                PermissionMode::ReadOnly
+            ),
+            ValidationResult::Block { reason } if reason.contains("sed -i")
+        ));
     }
 
     // --- extract_first_command ---

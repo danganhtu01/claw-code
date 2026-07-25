@@ -17,6 +17,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::permission_enforcer::lexically_normalize;
+
 use serde::{Deserialize, Serialize};
 
 fn now_secs() -> u64 {
@@ -978,7 +980,8 @@ fn path_matches_allowlist(cwd: &str, trusted_root: &str) -> bool {
 }
 
 fn normalize_path(path: &str) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| Path::new(path).to_path_buf())
+    let lexical = PathBuf::from(lexically_normalize(path));
+    std::fs::canonicalize(&lexical).unwrap_or(lexical)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -148,6 +148,16 @@ fn clean_env_cli_reaches_mock_anthropic_service_across_scripted_parity_scenarios
             extra_env: None,
             resume_session: None,
         },
+        ScenarioCase {
+            name: "edit_file_roundtrip",
+            permission_mode: "workspace-write",
+            allowed_tools: Some("edit_file"),
+            stdin: None,
+            prepare: prepare_edit_fixture,
+            assert: assert_edit_file_roundtrip,
+            extra_env: None,
+            resume_session: None,
+        },
     ];
 
     let case_names = cases.iter().map(|case| case.name).collect::<Vec<_>>();
@@ -194,8 +204,8 @@ fn clean_env_cli_reaches_mock_anthropic_service_across_scripted_parity_scenarios
         .collect();
     assert_eq!(
         messages_only.len(),
-        21,
-        "twelve scenarios should produce twenty-one /v1/messages requests (total captured: {}, includes count_tokens)",
+        23,
+        "thirteen scenarios should produce twenty-three /v1/messages requests (total captured: {}, includes count_tokens)",
         captured.len()
     );
     assert!(messages_only.iter().all(|request| request.stream));
@@ -228,6 +238,8 @@ fn clean_env_cli_reaches_mock_anthropic_service_across_scripted_parity_scenarios
             "plugin_tool_roundtrip",
             "auto_compact_triggered",
             "token_cost_reporting",
+            "edit_file_roundtrip",
+            "edit_file_roundtrip",
         ]
     );
 
@@ -387,6 +399,11 @@ fn prepare_auto_compact_fixture(workspace: &HarnessWorkspace) {
     .expect("pre-seeded session should write");
 }
 
+fn prepare_edit_fixture(workspace: &HarnessWorkspace) {
+    fs::write(workspace.root.join("fixture.txt"), "original content\n")
+        .expect("edit fixture should write");
+}
+
 fn prepare_noop(_: &HarnessWorkspace) {}
 
 fn prepare_read_fixture(workspace: &HarnessWorkspace) {
@@ -475,6 +492,28 @@ fn prepare_plugin_fixture(workspace: &HarnessWorkspace) {
         .to_string(),
     )
     .expect("plugin settings should write");
+}
+
+fn assert_edit_file_roundtrip(workspace: &HarnessWorkspace, run: &ScenarioRun) {
+    assert_eq!(run.response["iterations"], Value::from(2));
+    assert_eq!(
+        run.response["tool_uses"][0]["name"],
+        Value::String("edit_file".to_string())
+    );
+    assert!(run.response["message"]
+        .as_str()
+        .expect("message text")
+        .contains("fixture.txt"));
+    let contents =
+        fs::read_to_string(workspace.root.join("fixture.txt")).expect("fixture should still exist");
+    assert!(
+        contents.contains("edited"),
+        "fixture.txt should contain edited text after edit_file"
+    );
+    assert_eq!(
+        run.response["tool_results"][0]["is_error"],
+        Value::Bool(false)
+    );
 }
 
 fn assert_streaming_text(_: &HarnessWorkspace, run: &ScenarioRun) {

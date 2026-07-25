@@ -55,7 +55,7 @@ pub(crate) fn detect_lane_completion(
     // All conditions met — create completed context
     Some(LaneContext {
         lane_id: output.agent_id.clone(),
-        green_level: 3, // Workspace green
+        green_level: 3, // MergeReady (u8=3; matches green_contract::GreenLevel::MergeReady discriminant)
         green_contract_satisfied: true,
         branch_freshness: std::time::Duration::from_secs(0),
         blocker: LaneBlocker::None,
@@ -79,7 +79,7 @@ pub(crate) fn evaluate_completed_lane(context: &LaneContext) -> Vec<PolicyAction
             "closeout-completed-lane",
             PolicyCondition::And(vec![
                 PolicyCondition::LaneCompleted,
-                PolicyCondition::GreenAt { level: 3 },
+                PolicyCondition::GreenAt { level: 3 }, // 3 = MergeReady; see green_contract::GreenLevel
             ]),
             PolicyAction::CloseoutLane,
             10,

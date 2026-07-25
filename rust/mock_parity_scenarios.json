@@ -105,5 +105,14 @@
     "parity_refs": [
       "Token counting / cost tracking accuracy"
     ]
+  },
+  {
+    "name": "edit_file_roundtrip",
+    "category": "file-tools",
+    "description": "Exercises edit_file tool execution and final assistant synthesis.",
+    "parity_refs": [
+      "Mock parity harness — milestone 1",
+      "File tools — harness-validated flows"
+    ]
   }
 ]

@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::permission_enforcer::lexically_normalize;
 use crate::session::{parse_created_at_ms_from_session_id, Session, SessionError};
 
 /// Per-worktree session store that namespaces on-disk session files by
@@ -809,7 +810,8 @@ fn workspace_roots_match(left: &Path, right: &Path) -> bool {
 }
 
 fn canonicalize_for_compare(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let lexical = PathBuf::from(lexically_normalize(&path.to_string_lossy()));
+    fs::canonicalize(&lexical).unwrap_or(lexical)
 }
 
 fn path_is_within_workspace(path: &Path, workspace_root: &Path) -> bool {
