@@ -190,6 +190,14 @@ impl PermissionPolicy {
         context: &PermissionContext,
         prompter: Option<&mut dyn PermissionPrompter>,
     ) -> PermissionOutcome {
+        // Normalize to lowercase so that deny/allow rules (stored lowercase at
+        // parse time, #94) and denied_tools entries match MCP tool names that
+        // preserve uppercase via normalize_name_for_mcp (e.g.
+        // mcp__MyServer__MyTool must be caught by denied_tools:
+        // ["mcp__myserver__mytool"]).
+        let tool_name_lc = tool_name.to_ascii_lowercase();
+        let tool_name = tool_name_lc.as_str();
+
         // #159: check denied_tools before rule-based evaluation. Tools listed
         // in the denied_tools config are unconditionally denied regardless of
         // permission mode.
@@ -633,6 +641,32 @@ mod tests {
 
         let result = policy.authorize("read_file", "{}", None);
         assert_eq!(result, PermissionOutcome::Allow);
+    }
+
+    #[test]
+    fn denied_tools_is_case_insensitive_for_mcp_tool_names() {
+        // denied_tools entries are lowercased at parse time (#94), but MCP tool
+        // names preserve uppercase via normalize_name_for_mcp. Both the
+        // canonical lowercase form and a mixed-case variant must be blocked.
+        let rules = RuntimePermissionRuleConfig::new(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec!["mcp__myserver__mytool".to_string()],
+        );
+        let policy = PermissionPolicy::new(PermissionMode::Allow).with_permission_rules(&rules);
+
+        let result_lc = policy.authorize("mcp__myserver__mytool", "{}", None);
+        assert!(
+            matches!(result_lc, PermissionOutcome::Deny { reason } if reason.contains("denied_tools")),
+            "lowercase form must be denied"
+        );
+
+        let result_mc = policy.authorize("mcp__MyServer__MyTool", "{}", None);
+        assert!(
+            matches!(result_mc, PermissionOutcome::Deny { reason } if reason.contains("denied_tools")),
+            "mixed-case form must be denied"
+        );
     }
 
     #[test]

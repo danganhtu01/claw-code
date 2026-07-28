@@ -201,7 +201,7 @@ fn is_within_workspace(path: &str, workspace_root: &str) -> bool {
 /// Collapse `.` and `..` segments without consulting the filesystem.
 /// `..` that would climb above an absolute root is clamped at `/`, so the
 /// result can never be a prefix-match for a deeper workspace root.
-fn lexically_normalize(path: &str) -> String {
+pub(crate) fn lexically_normalize(path: &str) -> String {
     let is_absolute = path.starts_with('/');
     let mut stack: Vec<&str> = Vec::new();
     for component in path.split('/') {
@@ -234,10 +234,11 @@ fn lexically_normalize(path: &str) -> String {
 /// - `git` is allowed only for a known set of non-mutating subcommands.
 /// - `find` is rejected when it carries an action that can execute or delete.
 ///
-/// Residual known gaps (documented, not yet closed): `sed`'s `w`/`e` script
-/// commands and `awk`'s `system()` can still mutate — these require quoting or
-/// metacharacters that the checks above usually catch, but a dedicated parser
-/// would be more robust. Tracked as follow-up.
+/// Residual known gaps (documented, not yet closed): `sed`'s `w` script
+/// command can still write files — requires a dedicated script-body parser to
+/// close fully. `awk`'s inline `system()` and `sed`'s inline `e` flag are
+/// caught by the metacharacter guard (they require `{}`/`;`). External-script
+/// forms (`-f`) are blocked explicitly below.
 fn is_read_only_command(command: &str) -> bool {
     // Shell metacharacters that enable command chaining, substitution,
     // piping, redirection, or subshells. Presence of any of these means we
@@ -276,6 +277,23 @@ fn is_read_only_command(command: &str) -> bool {
             || command.contains("-delete")
             || command.contains("-ok")
             || command.contains("-fprintf"))
+    {
+        return false;
+    }
+
+    // `awk`/`sed` flags that bypass the read-only guarantee — checked at the token
+    // level so attached forms (e.g. `-i.bak`, `-fscript`) are caught without
+    // relying on space-based substring matching:
+    //   -f / --file  → loads an external script (system() / e-command risk)
+    //   -i / --in-place → in-place file edit; `-i.bak` has no space after `-i`
+    //                     so the trailing `command.contains("-i ")` guard misses it
+    if (first_token == "awk" || first_token == "sed")
+        && tokens.any(|t| {
+            t.starts_with("-f")
+                || t.starts_with("--file")
+                || t.starts_with("-i")
+                || t == "--in-place"
+        })
     {
         return false;
     }
@@ -491,6 +509,50 @@ mod tests {
         // -exec uses braces/semicolon which also trip the metachar guard,
         // but the explicit action check is the primary defense.
         assert!(!is_read_only_command("find . -execdir rm rf"));
+    }
+
+    #[test]
+    fn read_only_rejects_awk_sed_external_script() {
+        // Regression: -f loads an external script file with no shell metacharacters
+        // in the command itself, so the metachar guard does not fire. The explicit
+        // -f / --file check must catch these.
+        // Space-separated form.
+        assert!(!is_read_only_command("awk -f transform.awk input.txt"));
+        assert!(!is_read_only_command(
+            "awk -v OFS=, -f transform.awk data.csv"
+        ));
+        assert!(!is_read_only_command("sed -f commands.sed file.txt"));
+        assert!(!is_read_only_command("sed -n -f commands.sed file.txt"));
+        // Attached form (no space between flag and filename).
+        assert!(!is_read_only_command("awk -ftransform.awk input.txt"));
+        assert!(!is_read_only_command("sed -fcommands.sed file.txt"));
+        // Long-flag forms (sed only).
+        assert!(!is_read_only_command("sed --file=commands.sed file.txt"));
+        assert!(!is_read_only_command("sed --file commands.sed file.txt"));
+        // Inline awk with braces is caught by the metachar guard ({} listed).
+        assert!(!is_read_only_command("awk '{print $1}' file"));
+        // Inline awk without braces (pattern-only) remains allowed.
+        assert!(is_read_only_command("awk '/pattern/' file.txt"));
+        // Inline sed without -i or -f remains allowed (stdout only).
+        assert!(is_read_only_command("sed 's/foo/bar/' file.txt"));
+    }
+
+    #[test]
+    fn read_only_rejects_sed_inplace_attached_suffix() {
+        // Regression: `-i.bak` and `-i''` have no space after `-i`, so the
+        // trailing `command.contains("-i ")` guard misses them. The token-level
+        // check in the awk/sed block must catch all attached forms.
+        assert!(!is_read_only_command("sed -i.bak 's/foo/bar/' file.txt"));
+        assert!(!is_read_only_command("sed -ibak 's/foo/bar/' file.txt"));
+        // Space-separated form still rejected (belt-and-suspenders).
+        assert!(!is_read_only_command("sed -i 's/foo/bar/' file.txt"));
+        // awk in-place (gawk extension): use a metachar-free expression so the test
+        // exercises the -i flag check rather than the metachar guard.
+        assert!(!is_read_only_command("awk -iinplace NR==1 file.txt"));
+        // Verify --in-place long form is also rejected at the token level.
+        assert!(!is_read_only_command(
+            "sed --in-place 's/foo/bar/' file.txt"
+        ));
     }
 
     // --- Hardening regression tests (#1: workspace path traversal) ---

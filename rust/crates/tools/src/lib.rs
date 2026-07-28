@@ -15,6 +15,7 @@ use api::{
 use plugins::PluginTool;
 use reqwest::blocking::Client;
 use runtime::{
+    bash_validation::{validate_command, ValidationResult},
     check_freshness, dedupe_superseded_commit_events, edit_file_in_workspace, execute_bash,
     glob_search_in_workspace, grep_search_in_workspace, load_system_prompt,
     lsp_client::LspRegistry,
@@ -1377,6 +1378,12 @@ fn execute_tool_with_enforcer(
             let bash_input: BashCommandInput = from_value(input)?;
             let classified_mode = classify_bash_permission(&bash_input.command);
             maybe_enforce_permission_check_with_mode(enforcer, name, input, classified_mode)?;
+            let workspace = std::env::current_dir().unwrap_or_default();
+            if let ValidationResult::Block { reason } =
+                validate_command(&bash_input.command, classified_mode, &workspace)
+            {
+                return Err(reason);
+            }
             run_bash(bash_input)
         }
         "read_file" => {

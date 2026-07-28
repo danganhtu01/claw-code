@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::permission_enforcer::lexically_normalize;
+
 use serde::{Deserialize, Serialize};
 
 const TRUST_PROMPT_CUES: &[&str] = &[
@@ -213,23 +215,6 @@ impl TrustConfig {
             }
         }
 
-        // Check if pattern is a path component match (bounded by /)
-        if path_normalized
-            .split('/')
-            .any(|component| component == pattern_normalized)
-        {
-            return true;
-        }
-
-        // Check if pattern appears as a substring within a path component
-        // (e.g., "repo" matches "/tmp/worktrees/repo-a")
-        if path_normalized
-            .split('/')
-            .any(|component| component.contains(&pattern_normalized))
-        {
-            return true;
-        }
-
         // Glob matching for patterns with ? or * in the middle
         if pattern.contains('?') || pattern.contains("/*/") || pattern.starts_with("*/") {
             return Self::glob_matches(&pattern_normalized, &path_normalized);
@@ -432,7 +417,11 @@ fn path_matches(candidate: &str, root: &Path) -> bool {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    // Resolve `..` and `.` lexically first so the fallback is safe even when
+    // the path doesn't exist yet — `canonicalize` failure on a raw path would
+    // return a PathBuf with `..` intact, which `starts_with` cannot safely use.
+    let lexical = PathBuf::from(lexically_normalize(&path.to_string_lossy()));
+    std::fs::canonicalize(&lexical).unwrap_or(lexical)
 }
 
 /// Extract repository name from a path for event context.
@@ -523,13 +512,30 @@ mod path_matching_tests {
     }
 
     #[test]
-    fn pattern_matches_contains() {
-        // Pattern contained within path
-        assert!(TrustConfig::pattern_matches(
+    fn no_component_equality_bypass() {
+        // A bare directory name must NOT match a path that merely contains it as a component.
+        // Allowing this lets an attacker craft /tmp/attacker/<allowlisted-name>/evil to
+        // escalate trust.
+        assert!(!TrustConfig::pattern_matches(
+            "projects",
+            "/tmp/attacker/projects/evil"
+        ));
+        assert!(!TrustConfig::pattern_matches(
             "worktrees",
             "/tmp/worktrees/repo-a"
         ));
-        assert!(TrustConfig::pattern_matches(
+    }
+
+    #[test]
+    fn no_substring_component_bypass() {
+        // A pattern must NOT match because it appears as a substring inside a path component.
+        // Allowing this lets an attacker create /tmp/my-repo-payload/evil to escalate trust
+        // when "my-repo" is in the victim's allowlist.
+        assert!(!TrustConfig::pattern_matches(
+            "my-repo",
+            "/tmp/crafted/my-repo-payload/evil"
+        ));
+        assert!(!TrustConfig::pattern_matches(
             "repo",
             "/tmp/worktrees/repo-a"
         ));
@@ -864,6 +870,26 @@ mod tests {
 
         // then
         assert!(!matched);
+    }
+
+    #[test]
+    fn dotdot_traversal_does_not_bypass_trusted_root() {
+        // /tmp/worktrees/../attacker/evil resolves lexically to /tmp/attacker/evil,
+        // which must NOT match a trusted_root of /tmp/worktrees.
+        assert!(!path_matches_trusted_root(
+            "/tmp/worktrees/../attacker/evil",
+            "/tmp/worktrees"
+        ));
+        // Similarly, a traversal that climbs to the root cannot spoof a match.
+        assert!(!path_matches_trusted_root(
+            "/tmp/worktrees/../../etc/passwd",
+            "/tmp/worktrees"
+        ));
+        // A path that stays inside after resolving .. must still match.
+        assert!(path_matches_trusted_root(
+            "/tmp/worktrees/repo/../repo2",
+            "/tmp/worktrees"
+        ));
     }
 
     #[test]
