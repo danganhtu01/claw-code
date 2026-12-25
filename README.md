@@ -1,5 +1,7 @@
 # Claw Code
 
+> **This fork is stopped: no work on it since 26 July 2026.** It is kept for its history; the project itself is [`ultraworkers/claw-code`](https://github.com/ultraworkers/claw-code).
+
 <p align="center">
   <a href="https://github.com/code-yeongyu/lazycodex">
     <img src="https://img.shields.io/badge/LazyCodex-codex%20for%20no--brainers-111111?style=for-the-badge&logo=github&logoColor=white" alt="LazyCodex banner" />
